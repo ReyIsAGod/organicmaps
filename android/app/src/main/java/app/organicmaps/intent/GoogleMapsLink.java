@@ -1,6 +1,9 @@
 package app.organicmaps.intent;
 
+import app.organicmaps.sdk.util.log.Logger;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UnsupportedEncodingException;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -15,6 +18,7 @@ import java.util.regex.Pattern;
 /** Translates Google Maps links into geo: URIs, which the core already understands. */
 final class GoogleMapsLink
 {
+  private static final String TAG = GoogleMapsLink.class.getSimpleName();
   private static final String NUMBER = "([+-]?\\d+(?:\\.\\d+)?)";
   private static final Pattern URL_PARTS =
       Pattern.compile("^https?://([^/?#:]+)(?::\\d+)?([^?#]*)(?:\\?([^#]*))?(?:#.*)?$", Pattern.CASE_INSENSITIVE);
@@ -25,6 +29,10 @@ final class GoogleMapsLink
   private static final Pattern VIEWPORT = Pattern.compile("@" + NUMBER + "," + NUMBER + "(?:,(\\d+(?:\\.\\d+)?)z)?");
   private static final Pattern COORDINATES =
       Pattern.compile("(?:loc:)?\\s*" + NUMBER + "\\s*,\\s*" + NUMBER + "\\s*(?:\\(.*\\))?");
+  // [distance, lon, lat] of the place record in a Maps embed page. Decimal
+  // points are required so placeholder arrays such as [0,0,0] do not match.
+  private static final Pattern EMBED_COORDS =
+      Pattern.compile("\\[\\d+\\.\\d+,(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)\\]");
   private static final int MAX_REDIRECTS = 5;
   private static final int TIMEOUT_MS = 10000;
 
@@ -66,26 +74,193 @@ final class GoogleMapsLink
   /** Follows redirects of a short link. Does network I/O, so never call it on the UI thread. */
   static String expand(String url) throws IOException
   {
-    for (int i = 0; i < MAX_REDIRECTS && isShort(url); ++i)
+    // Follow redirects from both short links and intermediate Google Maps URLs.
+    url = followRedirects(url);
+
+    // Some shared links resolve to a maps.google.com URL containing an FTID
+    // but no coordinates. Resolve its CID to obtain the canonical place URL.
+    if (!PIN.matcher(url).find())
     {
+      final String cid = extractCid(url);
+      if (cid != null)
+      {
+        final String cidUrl = "https://www.google.com/maps?cid=" + cid;
+        final String resolved = followRedirects(cidUrl);
+
+        if (PIN.matcher(resolved).find())
+          url = resolved;
+      }
+    }
+
+    // The ?cid= page is now served as a 200 app shell with no redirect and
+    // no place data. Fall back to the embed endpoint, which renders the
+    // place record server-side.
+    if (!PIN.matcher(url).find())
+    {
+      final String resolved = resolveByEmbed(url);
+      if (resolved != null)
+        url = resolved;
+    }
+
+    return url;
+  }
+
+  /** Follow HTTP redirects across Google Maps URLs. */
+  private static String followRedirects(String url) throws IOException
+  {
+    for (int i = 0; i < MAX_REDIRECTS; ++i)
+    {
+      if (!isShort(url) && !isLong(url))
+        break;
+
       final URL source = new URL(url.replaceFirst("(?i)^http:", "https:"));
-      final HttpURLConnection connection = (HttpURLConnection) source.openConnection();
+      final HttpURLConnection connection =
+          (HttpURLConnection) source.openConnection();
+
       try
       {
+        connection.setRequestMethod("GET");
         connection.setInstanceFollowRedirects(false);
         connection.setConnectTimeout(TIMEOUT_MS);
         connection.setReadTimeout(TIMEOUT_MS);
+        connection.setRequestProperty("User-Agent",
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+                + "Chrome/120.0 Mobile Safari/537.36");
+
+        final int status = connection.getResponseCode();
         final String location = connection.getHeaderField("Location");
-        if (location == null)
+
+        if (status < 300 || status >= 400 || location == null)
+        {
+          Logger.i(TAG, "Google Maps: no redirect, status=" + status + " url=" + url);
           break;
-        url = new URL(source, location).toString();
+        }
+
+        final String next = new URL(source, location).toString();
+
+        if (!isShort(next) && !isLong(next))
+          break;
+
+        url = next;
       }
       finally
       {
         connection.disconnect();
       }
     }
+
     return url;
+  }
+
+  /** Extract the decimal CID from Google's hexadecimal FTID. */
+  private static String extractCid(String url)
+  {
+    final Matcher parts = URL_PARTS.matcher(url);
+    if (!parts.matches())
+      return null;
+
+    final Map<String, String> params = parseQuery(parts.group(3));
+    final String ftid = params.get("ftid");
+    if (ftid == null)
+      return null;
+
+    final Matcher matcher =
+        Pattern.compile("0x[0-9a-fA-F]+:0x([0-9a-fA-F]+)")
+            .matcher(ftid);
+
+    if (!matcher.find())
+      return null;
+
+    try
+    {
+      return Long.toUnsignedString(
+          Long.parseUnsignedLong(matcher.group(1), 16));
+    }
+    catch (NumberFormatException e)
+    {
+      return null;
+    }
+  }
+
+  /**
+   * Resolve the place of a URL that only has a search query (and FTID) via
+   * the Maps embed endpoint, whose page contains the place record with its
+   * coordinates. @return a canonical place URL with a PIN, or null.
+   */
+  private static String resolveByEmbed(String url)
+  {
+    final Matcher parts = URL_PARTS.matcher(url);
+    if (!parts.matches())
+      return null;
+
+    final Map<String, String> params = parseQuery(parts.group(3));
+    final String query = params.get("q");
+    final String ftid = params.get("ftid");
+    if (query == null || query.isEmpty())
+      return null;
+
+    final String body;
+    try
+    {
+      final URL source = new URL(
+          "https://www.google.com/maps?q=" + URLEncoder.encode(query, "UTF-8") + "&output=embed");
+      final HttpURLConnection connection = (HttpURLConnection) source.openConnection();
+      try
+      {
+        connection.setConnectTimeout(TIMEOUT_MS);
+        connection.setReadTimeout(TIMEOUT_MS);
+        connection.setRequestProperty("User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                + "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+        final ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (InputStream in = connection.getInputStream())
+        {
+          final byte[] buffer = new byte[4096];
+          int read;
+          while ((read = in.read(buffer)) != -1)
+            out.write(buffer, 0, read);
+        }
+        body = out.toString("UTF-8");
+      }
+      finally
+      {
+        connection.disconnect();
+      }
+    }
+    catch (IOException e)
+    {
+      Logger.w(TAG, "Google Maps embed lookup failed", e);
+      return null;
+    }
+
+    // The coordinates precede the record's FTID; the last match before it
+    // belongs to this place. Without an FTID, take the last match overall.
+    final int ftidIndex = ftid == null ? -1 : body.indexOf('"' + ftid + '"');
+    final String head = ftidIndex >= 0 ? body.substring(0, ftidIndex) : body;
+    final Matcher coords = EMBED_COORDS.matcher(head);
+    String point = null;
+    while (coords.find())
+    {
+      final String candidate =
+          point(formatCoordinate(coords.group(2)), formatCoordinate(coords.group(1)));
+      if (candidate != null)
+        point = candidate;
+    }
+    if (point == null)
+      return null;
+
+    final String[] latLon = point.split(",");
+    return "https://www.google.com/maps/place/" + encode(query)
+        + "/@" + point + "/data=!3m1!4b1!4m6!3m5!8m2!3d" + latLon[0] + "!4d" + latLon[1];
+  }
+
+  /** Trim a coordinate to 7 decimal places (~1 cm), as in Google place URLs. */
+  private static String formatCoordinate(String value)
+  {
+    String s = String.format(Locale.ROOT, "%.7f", Double.parseDouble(value));
+    while (s.contains(".") && s.endsWith("0"))
+      s = s.substring(0, s.length() - 1);
+    return s.endsWith(".") ? s.substring(0, s.length() - 1) : s;
   }
 
   /** @return a geo: URI, or null if the link has no usable place. */

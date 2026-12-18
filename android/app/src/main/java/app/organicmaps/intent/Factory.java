@@ -97,7 +97,14 @@ public class Factory
         String geo = null;
         try
         {
-          geo = GoogleMapsLink.toGeoUri(GoogleMapsLink.expand(link));
+          final String expanded = GoogleMapsLink.expand(link);
+
+          Logger.i(TAG, "Google Maps original: " + link);
+          Logger.i(TAG, "Google Maps expanded: " + expanded);
+
+          geo = GoogleMapsLink.toGeoUri(expanded);
+
+          Logger.i(TAG, "Google Maps geo URI: " + geo);
         }
         catch (IOException e)
         {
