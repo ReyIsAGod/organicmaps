@@ -5,6 +5,7 @@ import static app.organicmaps.api.Const.EXTRA_PICK_POINT;
 import android.content.ContentResolver;
 import android.content.Intent;
 import android.net.Uri;
+import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.core.content.IntentCompat;
 import app.organicmaps.MwmActivity;
@@ -20,14 +21,18 @@ import app.organicmaps.sdk.bookmarks.data.BookmarkManager;
 import app.organicmaps.sdk.bookmarks.data.MapObject;
 import app.organicmaps.sdk.routing.RoutingController;
 import app.organicmaps.sdk.search.SearchEngine;
+import app.organicmaps.sdk.util.log.Logger;
 import app.organicmaps.sdk.util.StorageUtils;
 import app.organicmaps.sdk.util.concurrency.ThreadPool;
 import java.io.File;
+import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 
 public class Factory
 {
+  private static final String TAG = Factory.class.getSimpleName();
+
   public static boolean isStartedForApiResult(@NonNull Intent intent)
   {
     // FLAG_ACTIVITY_FORWARD_RESULT can be absent even when the caller awaits a result,
@@ -68,6 +73,45 @@ public class Factory
       final File tempDir = new File(StorageUtils.getTempPath(app));
       final ContentResolver resolver = activity.getContentResolver();
       ThreadPool.getStorage().execute(() -> BookmarkManager.INSTANCE.importBookmarksFiles(resolver, uris, tempDir));
+      return true;
+    }
+  }
+
+  public static class GoogleMapsProcessor implements IntentProcessor
+  {
+    @Override
+    public boolean process(@NonNull Intent intent, @NonNull MwmActivity activity)
+    {
+      final String text;
+      if (Intent.ACTION_VIEW.equals(intent.getAction()))
+        text = intent.getDataString();
+      else if (Intent.ACTION_SEND.equals(intent.getAction()))
+        text = intent.getStringExtra(Intent.EXTRA_TEXT);
+      else
+        return false;
+      final String link = GoogleMapsLink.find(text);
+      if (link == null)
+        return false;
+
+      ThreadPool.getWorker().execute(() -> {
+        String geo = null;
+        try
+        {
+          geo = GoogleMapsLink.toGeoUri(GoogleMapsLink.expand(link));
+        }
+        catch (IOException e)
+        {
+          Logger.w(TAG, "Failed to expand a short link", e);
+        }
+        final String result = geo;
+        activity.runOnUiThread(() -> {
+          if (activity.isDestroyed())
+            return;
+          if (result == null
+              || !new UrlProcessor().process(new Intent(Intent.ACTION_VIEW, Uri.parse(result)), activity))
+            Toast.makeText(activity, "Could not open this Google Maps link", Toast.LENGTH_LONG).show();
+        });
+      });
       return true;
     }
   }
