@@ -34,9 +34,9 @@ def getVersion() {
 }
 
 rootProject.ext {
-    def ver = getVersion()
-    versionCode = ver.V1
-    versionName = ver.V2
+    // Rganic Maps v0.1: reset versioning for this fork (was date-based upstream).
+    versionCode = 1
+    versionName = '0.1'
     appId = 'app.organicmaps'
     CI = System.getenv("CI") != null
 }
